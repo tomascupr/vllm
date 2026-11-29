@@ -245,9 +245,16 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
-    def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+    def _sample_sequential(
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        num_draft_steps: int | None = None,
+    ) -> None:
+        n_spec = self.num_speculative_steps
+        n_active = n_spec if num_draft_steps is None else min(num_draft_steps, n_spec)
         if self._draft_topk is not None:
-            self._sample_sequential_topk(num_reqs, head_hidden)
+            self._sample_sequential_topk(num_reqs, head_hidden, n_active)
             return
         # A draft model can run the Markov steps below with its own kernels.
         # It returns False, having done nothing, for a step that the loop
@@ -259,14 +266,29 @@ class DSparkSpeculator(DFlashSpeculator):
             return
 
         # Sequential Markov sampling over the backbone's output hidden states.
-        n_spec = self.num_speculative_steps
         num_sample = num_reqs * n_spec
+        if n_active < n_spec:
+            sample_indices = (
+                self.sample_indices[:num_sample]
+                .view(num_reqs, n_spec)[:, :n_active]
+                .reshape(-1)
+            )
+            idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)[
+                :, :n_active
+            ]
+            sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)[
+                :, :n_active
+            ]
+        else:
+            sample_indices = self.sample_indices[:num_sample]
+            idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
+            sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
         # Per-(req, position) head hidden, ordered (req, step).
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        sample_hidden = head_hidden[sample_indices]
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
         base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
-        base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
+        base_logits = base_logits.view(num_reqs, n_active, vocab_size)
 
         # Anchor (bonus) token per request = the input id at query offset 0,
         # read via the precomputed persistent index (fixed buffer for capture).
@@ -274,13 +296,15 @@ class DSparkSpeculator(DFlashSpeculator):
             base_logits,
             sample_hidden,
             self.input_buffers.input_ids,
-            self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec),
-            self.sample_pos[:num_sample].view(num_reqs, n_spec),
-            self.draft_tokens[:num_reqs],
+            idx_map,
+            sample_pos,
+            self.draft_tokens[:num_reqs, :n_active],
             prev_indices=self._anchor_idx[:num_reqs],
         )
         if confidence is not None:
-            self.draft_token_confidence_probs[:num_reqs] = confidence
+            self.draft_token_confidence_probs[:num_reqs, :n_active] = confidence
+            if n_active < n_spec:
+                self.draft_token_confidence_probs[:num_reqs, n_active:].zero_()
 
     def _sample_markov_chain(
         self,
@@ -320,7 +344,7 @@ class DSparkSpeculator(DFlashSpeculator):
         markov_embeds = []
         hidden_by_step = hidden.view(*out_tokens.shape, -1)
         state: torch.Tensor | None = None
-        for i in range(self.num_speculative_steps):
+        for i in range(out_tokens.shape[1]):
             # Sequential stage: Markov bias from the previously sampled token.
             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
             if self.use_confidence_head:
@@ -360,7 +384,10 @@ class DSparkSpeculator(DFlashSpeculator):
         return confidence.view(shape)
 
     def _sample_sequential_sharded(
-        self, num_reqs: int, head_hidden: torch.Tensor
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        num_draft_steps: int | None = None,
     ) -> None:
         """_sample_sequential with each TP rank sampling only its own requests.
 
@@ -369,13 +396,14 @@ class DSparkSpeculator(DFlashSpeculator):
         vocab-shard base logits for every request, in owner-sorted order. An
         all-to-all then gives each rank the full-vocab rows of the requests it
         owns, the Markov loop runs on just those rows, and an all-gather returns
-        the drafts in batch order. All shapes depend only on num_reqs, so the
-        step can be captured.
+        the drafts in batch order. All shapes depend only on num_reqs and
+        num_draft_steps, so the step can be captured.
         """
         assert self._sharded_sequential_comm is not None
         tp_group = get_tp_group()
         tp_size, tp_rank = tp_group.world_size, tp_group.rank_in_group
         n_spec = self.num_speculative_steps
+        n_active = n_spec if num_draft_steps is None else min(num_draft_steps, n_spec)
         capacity = cdiv(num_reqs, tp_size)
         # Rank r owns requests r, r + tp_size, r + 2 * tp_size, ...
         send_reqs = torch.arange(capacity, device=self.device) * tp_size + torch.arange(
@@ -391,19 +419,22 @@ class DSparkSpeculator(DFlashSpeculator):
         # Re-shard the draft logits from the vocab dimension to the batch dimension.
         # Afterwards, each rank holds the full-vocab logits of its own requests.
         # Padding slots read request 0's rows, and their results are discarded.
-        send_rows = send_reqs.clamp(min=0).unsqueeze(-1) * n_spec + self._step_cols
+        send_rows = (
+            send_reqs.clamp(min=0).unsqueeze(-1) * n_spec + self._step_cols[:n_active]
+        )
         send_hidden = head_hidden[self.sample_indices[send_rows.flatten()]]
         local_logits = self.model.compute_draft_logits_local(send_hidden)
-        num_local_rows = capacity * n_spec
+        num_local_rows = capacity * n_active
+        org_vocab_size = self.model.logits_processor.org_vocab_size
         base_logits = all_to_all_vocab_shards(
             local_logits, [num_local_rows] * tp_size, num_local_rows
-        ).view(capacity, n_spec, -1)[..., : self.model.logits_processor.org_vocab_size]
+        ).view(capacity, n_active, -1)[..., :org_vocab_size]
 
         # Sample draft tokens for the locally assigned requests.
         local_reqs = send_reqs[tp_rank]
         local_rows = send_rows[tp_rank]
-        local_tokens = self.draft_tokens.new_empty(capacity, n_spec)
-        local_hidden = send_hidden.view(tp_size, capacity * n_spec, -1)[tp_rank]
+        local_tokens = self.draft_tokens.new_empty(capacity, n_active)
+        local_hidden = send_hidden.view(tp_size, capacity * n_active, -1)[tp_rank]
         confidence = self._sample_markov_chain(
             base_logits,
             local_hidden,
@@ -427,13 +458,20 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Write the output draft tokens and confidences.
         packed = gathered[gathered_src_idxs]
-        self.draft_tokens[:num_reqs] = packed[:, :n_spec]
+        self.draft_tokens[:num_reqs, :n_active] = packed[:, :n_active]
         if confidence is not None:
-            self.draft_token_confidence_probs[:num_reqs] = (
-                packed[:, n_spec:].int().view(torch.float32)
+            self.draft_token_confidence_probs[:num_reqs, :n_active] = (
+                packed[:, n_active:].int().view(torch.float32)
             )
+            if n_active < n_spec:
+                self.draft_token_confidence_probs[:num_reqs, n_active:].zero_()
 
-    def _sample_sequential_topk(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+    def _sample_sequential_topk(
+        self,
+        num_reqs: int,
+        head_hidden: torch.Tensor,
+        num_draft_steps: int | None = None,
+    ) -> None:
         """Apply the sequential Markov head only to top-k base-logit candidates.
 
         Candidate selection is done once for all draft positions. At each
@@ -443,23 +481,38 @@ class DSparkSpeculator(DFlashSpeculator):
         """
         assert self._draft_topk is not None
         n_spec = self.num_speculative_steps
+        n_active = n_spec if num_draft_steps is None else min(num_draft_steps, n_spec)
         num_sample = num_reqs * n_spec
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        if n_active < n_spec:
+            sample_indices = (
+                self.sample_indices[:num_sample]
+                .view(num_reqs, n_spec)[:, :n_active]
+                .reshape(-1)
+            )
+            idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)[
+                :, :n_active
+            ]
+            sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)[
+                :, :n_active
+            ]
+        else:
+            sample_indices = self.sample_indices[:num_sample]
+            idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
+            sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
+        sample_hidden = head_hidden[sample_indices]
         base_logits = self.model.compute_draft_logits(sample_hidden)
-        base_logits = base_logits.view(num_reqs, n_spec, -1)
+        base_logits = base_logits.view(num_reqs, n_active, -1)
         base_values, draft_indices = base_logits.topk(self._draft_topk, dim=-1)
         # Reuse the dense backbone output as the normal sampler's input. Fill
         # once for all positions, then scatter only the corrected candidates
         # during the sequential loop.
         base_logits.fill_(float("-inf"))
-        idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
-        sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
         confidence_markov_embeds = []
         prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
-        hidden_by_step = sample_hidden.view(num_reqs, n_spec, -1)
+        hidden_by_step = sample_hidden.view(num_reqs, n_active, -1)
         state: torch.Tensor | None = None
 
-        for i in range(n_spec):
+        for i in range(n_active):
             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
             if self.use_confidence_head:
                 confidence_markov_embeds.append(markov_embed)
@@ -480,9 +533,11 @@ class DSparkSpeculator(DFlashSpeculator):
                 sample_hidden,
                 torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
             )
-            self.draft_token_confidence_probs[:num_reqs] = confidence.view(
-                num_reqs, n_spec
+            self.draft_token_confidence_probs[:num_reqs, :n_active] = confidence.view(
+                num_reqs, n_active
             )
+            if n_active < n_spec:
+                self.draft_token_confidence_probs[:num_reqs, n_active:].zero_()
 
     def _generate_draft(
         self,
@@ -492,6 +547,7 @@ class DSparkSpeculator(DFlashSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        num_draft_steps: int | None = None,
     ) -> None:
         # Full draft step (captured under CUDA graph): parallel backbone forward
         # then sequential Markov sampling over its hidden state outputs.
@@ -503,6 +559,6 @@ class DSparkSpeculator(DFlashSpeculator):
             cudagraph_runtime_mode,
         )
         if self._sharded_sequential_comm is not None:
-            self._sample_sequential_sharded(num_reqs, head_hidden)
+            self._sample_sequential_sharded(num_reqs, head_hidden, num_draft_steps)
         else:
-            self._sample_sequential(num_reqs, head_hidden)
+            self._sample_sequential(num_reqs, head_hidden, num_draft_steps)
